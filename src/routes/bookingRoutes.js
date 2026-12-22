@@ -8,6 +8,8 @@ const verifyRole = require("../middlewares/verifyRole");
 const router = express.Router();
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
+const ACTIVE_BOOKING_STATUSES = ["Pending", "Paid", "Approved"];
+
 // Create pending booking + Stripe checkout session (enforces no double booking)
 router.post("/create-checkout", verifyToken, async (req, res) => {
   try {
@@ -45,7 +47,7 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
       turfId,
       date,
       timeSlot,
-      status: { $ne: "Cancelled" },
+      status: { $in: ACTIVE_BOOKING_STATUSES },
     });
 
     if (existingActiveBooking) {
