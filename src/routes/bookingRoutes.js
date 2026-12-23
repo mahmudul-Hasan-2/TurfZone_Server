@@ -8,6 +8,13 @@ const verifyRole = require("../middlewares/verifyRole");
 const router = express.Router();
 
 const ACTIVE_BOOKING_STATUSES = ["Pending", "Paid", "Approved"];
+const ALLOWED_STATUSES = [
+  "Pending",
+  "Paid",
+  "Approved",
+  "Completed",
+  "Cancelled",
+];
 
 function getStripe() {
   const secretKey = process.env.STRIPE_SECRET_KEY;
@@ -33,6 +40,7 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
       return res.status(401).json({ message: "Invalid user session" });
     }
 
+    // Ensure date is in YYYY-MM-DD format on the client before sending
     const parsed = bookingSchema.safeParse(req.body);
     if (!parsed.success) {
       return res
@@ -213,6 +221,12 @@ router.post("/verify-payment", verifyToken, async (req, res) => {
         .json({ message: "Session ID does not match this booking" });
     }
 
+    if (booking.status === "Cancelled" && req.user.role !== "admin") {
+      return res.status(409).json({
+        message: "This booking was cancelled. Contact support or admin.",
+      });
+    }
+
     if (booking.paymentStatus !== "Paid") {
       await bookings.updateOne(
         { _id: bookingId },
@@ -295,14 +309,7 @@ router.patch("/:id/status", verifyToken, async (req, res) => {
     }
 
     const { status } = req.body;
-    const allowedStatuses = [
-      "Pending",
-      "Paid",
-      "Approved",
-      "Completed",
-      "Cancelled",
-    ];
-    if (!allowedStatuses.includes(status)) {
+    if (!ALLOWED_STATUSES.includes(status)) {
       return res.status(400).json({ message: "Invalid booking status" });
     }
 
@@ -315,6 +322,13 @@ router.patch("/:id/status", verifyToken, async (req, res) => {
     const isPlayer = booking.playerId?.toString() === userId.toString();
     const isOwner = booking.ownerId?.toString() === userId.toString();
     const isAdmin = req.user.role === "admin";
+
+    if ((status === "Paid" || status === "Pending") && !isAdmin) {
+      return res.status(403).json({
+        message:
+          "Paid or Pending status can only be set by payment verification or admin",
+      });
+    }
 
     if (
       (status === "Approved" || status === "Completed") &&
@@ -336,6 +350,12 @@ router.patch("/:id/status", verifyToken, async (req, res) => {
       return res
         .status(400)
         .json({ message: "Cannot approve an unpaid booking" });
+    }
+
+    if (status === "Completed" && booking.status !== "Approved" && !isAdmin) {
+      return res
+        .status(400)
+        .json({ message: "Only an Approved booking can be marked Completed" });
     }
 
     await bookings.updateOne(

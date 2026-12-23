@@ -30,7 +30,18 @@ const turfSchema = z.object({
 
 const bookingSchema = z.object({
   turfId: z.string().min(1),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD format"),
+  date: z
+    .string()
+    .transform((val) => {
+      const trimmed = val.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+      const d = new Date(trimmed);
+      if (Number.isNaN(d.getTime())) return trimmed;
+      return d.toISOString().split("T")[0];
+    })
+    .refine((val) => /^\d{4}-\d{2}-\d{2}$/.test(val), {
+      message: "Use YYYY-MM-DD format",
+    }),
   timeSlot: z.string().min(3),
 });
 
