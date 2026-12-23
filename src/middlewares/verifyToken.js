@@ -3,13 +3,17 @@ const { getDB } = require("../config/db");
 const { toObjectId } = require("../utils/validators");
 
 const verifyToken = async (req, res, next) => {
-  const authHeader = req.headers.authorization;
+  // 1. Read token from HttpOnly cookie
+  let token = req.cookies?.token;
 
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ message: "Unauthorized: No token provided" });
+  // 2. Optional fallback: Bearer header (useful for Postman/API testing)
+  if (!token && req.headers.authorization?.startsWith("Bearer ")) {
+    token = req.headers.authorization.split(" ")[1];
   }
 
-  const token = authHeader.split(" ")[1];
+  if (!token) {
+    return res.status(401).json({ message: "Unauthorized: No token provided" });
+  }
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);

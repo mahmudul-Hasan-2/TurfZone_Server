@@ -6,13 +6,33 @@ const verifyToken = require("../middlewares/verifyToken");
 const verifyRole = require("../middlewares/verifyRole");
 
 const router = express.Router();
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const ACTIVE_BOOKING_STATUSES = ["Pending", "Paid", "Approved"];
 
+function getStripe() {
+  const secretKey = process.env.STRIPE_SECRET_KEY;
+  if (!secretKey) {
+    throw new Error("STRIPE_SECRET_KEY is missing in environment variables");
+  }
+  return new Stripe(secretKey);
+}
+
+function getUserObjectId(req) {
+  return toObjectId(req.user?._id || req.user?.id);
+}
+
 // Create pending booking + Stripe checkout session (enforces no double booking)
 router.post("/create-checkout", verifyToken, async (req, res) => {
+  let createdBookingId = null;
+  const db = getDB();
+  const bookingsCollection = db.collection("bookings");
+
   try {
+    const playerId = getUserObjectId(req);
+    if (!playerId) {
+      return res.status(401).json({ message: "Invalid user session" });
+    }
+
     const parsed = bookingSchema.safeParse(req.body);
     if (!parsed.success) {
       return res
@@ -26,7 +46,6 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid turf ID" });
     }
 
-    const db = getDB();
     const turf = await db.collection("turfs").findOne({ _id: turfId });
     if (!turf) {
       return res.status(404).json({ message: "Turf not found" });
@@ -42,8 +61,22 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
         .json({ message: "Selected time slot is not available for this turf" });
     }
 
-    // Business rule check: prevent double booking for active bookings
-    const existingActiveBooking = await db.collection("bookings").findOne({
+    const totalPrice = Number(turf.pricePerHour);
+    if (!Number.isFinite(totalPrice) || totalPrice <= 0) {
+      return res
+        .status(400)
+        .json({ message: "Invalid turf hourly price configuration" });
+    }
+
+    if (!process.env.CLIENT_URL) {
+      return res
+        .status(500)
+        .json({ message: "CLIENT_URL is not configured on server" });
+    }
+
+    const stripe = getStripe();
+
+    const existingActiveBooking = await bookingsCollection.findOne({
       turfId,
       date,
       timeSlot,
@@ -51,19 +84,17 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
     });
 
     if (existingActiveBooking) {
-      return res
-        .status(409)
-        .json({ message: "This slot is already booked for the selected date" });
+      return res.status(409).json({
+        message: `This time slot (${timeSlot}) is already booked for ${date}. Please pick another slot or date.`,
+      });
     }
 
-    const totalPrice = Number(turf.pricePerHour);
     const now = new Date();
-
     const bookingDoc = {
       turfId,
       turfName: turf.name,
-      ownerId: turf.ownerId,
-      playerId: req.user._id,
+      ownerId: turf.ownerId ? toObjectId(turf.ownerId) || turf.ownerId : null,
+      playerId,
       playerEmail: req.user.email,
       date,
       timeSlot,
@@ -75,11 +106,10 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
       updatedAt: now,
     };
 
-    const insertResult = await db.collection("bookings").insertOne(bookingDoc);
-    const bookingId = insertResult.insertedId;
+    const insertResult = await bookingsCollection.insertOne(bookingDoc);
+    createdBookingId = insertResult.insertedId;
 
     const session = await stripe.checkout.sessions.create({
-      payment_method_types: ["card"],
       mode: "payment",
       customer_email: req.user.email,
       line_items: [
@@ -96,44 +126,60 @@ router.post("/create-checkout", verifyToken, async (req, res) => {
         },
       ],
       metadata: {
-        bookingId: bookingId.toString(),
+        bookingId: createdBookingId.toString(),
+        playerId: playerId.toString(),
       },
       success_url: `${process.env.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${process.env.CLIENT_URL}/turfs/${rawTurfId}?payment=cancelled`,
+      cancel_url: `${process.env.CLIENT_URL}/turfs/${rawTurfId}?payment=cancelled&bookingId=${createdBookingId.toString()}`,
     });
 
-    await db
-      .collection("bookings")
-      .updateOne(
-        { _id: bookingId },
-        { $set: { stripeSessionId: session.id, updatedAt: new Date() } },
-      );
+    await bookingsCollection.updateOne(
+      { _id: createdBookingId },
+      { $set: { stripeSessionId: session.id, updatedAt: new Date() } },
+    );
 
     return res.status(201).json({
-      bookingId,
+      bookingId: createdBookingId,
       checkoutUrl: session.url,
       sessionId: session.id,
     });
   } catch (error) {
-    if (error.code === 11000) {
-      return res
-        .status(409)
-        .json({ message: "Double booking prevented: slot already taken" });
+    console.error("[POST /api/bookings/create-checkout]", error);
+
+    if (createdBookingId) {
+      await bookingsCollection
+        .deleteOne({ _id: createdBookingId, status: "Pending" })
+        .catch(() => {});
     }
-    return res
-      .status(500)
-      .json({ message: "Failed to initiate checkout", detail: error.message });
+
+    if (error.code === 11000) {
+      return res.status(409).json({
+        message:
+          "Double booking prevented: this slot is already reserved for the selected date.",
+      });
+    }
+
+    return res.status(500).json({
+      message: "Failed to initiate checkout",
+      detail: error.message,
+    });
   }
 });
 
 // Verify payment on server via Stripe session ID before confirming booking
 router.post("/verify-payment", verifyToken, async (req, res) => {
   try {
+    const userId = getUserObjectId(req);
+    if (!userId) {
+      return res.status(401).json({ message: "Invalid user session" });
+    }
+
     const { sessionId } = req.body;
     if (!sessionId || typeof sessionId !== "string") {
       return res.status(400).json({ message: "sessionId is required" });
     }
 
+    const stripe = getStripe();
     const session = await stripe.checkout.sessions.retrieve(sessionId);
     if (!session || session.payment_status !== "paid") {
       return res.status(400).json({ message: "Payment not verified as paid" });
@@ -150,6 +196,21 @@ router.post("/verify-payment", verifyToken, async (req, res) => {
     const booking = await bookings.findOne({ _id: bookingId });
     if (!booking) {
       return res.status(404).json({ message: "Booking not found" });
+    }
+
+    const isOwnerOfBooking =
+      booking.playerId?.toString() === userId.toString() ||
+      req.user.role === "admin";
+    if (!isOwnerOfBooking) {
+      return res
+        .status(403)
+        .json({ message: "Not authorized to verify this booking payment" });
+    }
+
+    if (booking.stripeSessionId && booking.stripeSessionId !== session.id) {
+      return res
+        .status(400)
+        .json({ message: "Session ID does not match this booking" });
     }
 
     if (booking.paymentStatus !== "Paid") {
@@ -169,16 +230,24 @@ router.post("/verify-payment", verifyToken, async (req, res) => {
     const updated = await bookings.findOne({ _id: bookingId });
     return res.status(200).json({ message: "Payment verified", data: updated });
   } catch (error) {
-    return res.status(500).json({ message: "Payment verification failed" });
+    console.error("[POST /api/bookings/verify-payment]", error);
+    return res
+      .status(500)
+      .json({ message: "Payment verification failed", detail: error.message });
   }
 });
 
 // Player booking & payment history
 router.get("/my", verifyToken, async (req, res) => {
   try {
+    const userId = getUserObjectId(req);
+    if (!userId) {
+      return res.status(401).json({ message: "Invalid user session" });
+    }
+
     const list = await getDB()
       .collection("bookings")
-      .find({ playerId: req.user._id })
+      .find({ playerId: userId })
       .sort({ createdAt: -1 })
       .toArray();
     return res.status(200).json({ data: list });
@@ -194,7 +263,12 @@ router.get(
   verifyRole("owner", "admin"),
   async (req, res) => {
     try {
-      const query = req.user.role === "admin" ? {} : { ownerId: req.user._id };
+      const userId = getUserObjectId(req);
+      if (!userId && req.user.role !== "admin") {
+        return res.status(401).json({ message: "Invalid user session" });
+      }
+
+      const query = req.user.role === "admin" ? {} : { ownerId: userId };
       const list = await getDB()
         .collection("bookings")
         .find(query)
@@ -210,6 +284,11 @@ router.get(
 // Status flow update (Approved, Completed, Cancelled)
 router.patch("/:id/status", verifyToken, async (req, res) => {
   try {
+    const userId = getUserObjectId(req);
+    if (!userId) {
+      return res.status(401).json({ message: "Invalid user session" });
+    }
+
     const bookingId = toObjectId(req.params.id);
     if (!bookingId) {
       return res.status(400).json({ message: "Invalid booking ID" });
@@ -233,8 +312,8 @@ router.patch("/:id/status", verifyToken, async (req, res) => {
       return res.status(404).json({ message: "Booking not found" });
     }
 
-    const isPlayer = booking.playerId.toString() === req.user._id.toString();
-    const isOwner = booking.ownerId?.toString() === req.user._id.toString();
+    const isPlayer = booking.playerId?.toString() === userId.toString();
+    const isOwner = booking.ownerId?.toString() === userId.toString();
     const isAdmin = req.user.role === "admin";
 
     if (

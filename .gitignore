@@ -28,3 +28,4 @@ coverage/
 dist/
 build/
 tmp/
+.vercel

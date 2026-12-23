@@ -21,7 +21,7 @@ const loginSchema = z.object({
 const turfSchema = z.object({
   name: z.string().min(2).max(120),
   location: z.string().min(2).max(150),
-  sportType: z.enum(["Football", "Cricket", "Badminton"]),
+  sportType: z.enum(["Football", "Cricket", "Badminton", "Tennis", "Padel"]),
   pricePerHour: z.coerce.number().positive(),
   description: z.string().min(5).max(1000),
   imageUrl: z.string().optional().default(""),
